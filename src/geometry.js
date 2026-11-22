@@ -15,8 +15,8 @@ const DIRS = [
     { name: 'east', d: new Vec3(1, 0, 0) }
 ];
 
-/** 与服务器一致的方块交互距离 */
-const REACH = 3.9;
+/** 有效作业距离：脚到方块中心超过这个值服务端就不再受理放置/挖掘 */
+const REACH = 3.0;
 
 function sleep(ms) {
     return new Promise((r) => setTimeout(r, ms));

@@ -167,20 +167,188 @@ async function gotoSmart(bot, target, opts = {}) {
     return { ok: Math.hypot(target.x - p.x, target.z - p.z) <= range + 1.5 };
 }
 
+/** 可站立格：脚下实心、身体与头部可替换 */
+function canStandAt(bot, p) {
+    return isSolid(blockAt(bot, p.offset(0, -1, 0)))
+        && isReplaceable(blockAt(bot, p))
+        && isReplaceable(blockAt(bot, p.offset(0, 1, 0)));
+}
+
+/** 紧贴目标格、可站立、离 bot 最近的四个水平邻居 */
+function standCellFor(bot, T) {
+    const p0 = bot.entity.position;
+    let best = null;
+    let bd = Infinity;
+    for (const d of DIRS) {
+        if (d.name === 'up' || d.name === 'down')
+            continue;
+        const c = T.plus(d.d);
+        if (!canStandAt(bot, c))
+            continue;
+        const dd = Math.hypot(c.x + 0.5 - p0.x, c.z + 0.5 - p0.z);
+        if (dd < bd) {
+            bd = dd;
+            best = c;
+        }
+    }
+    return best;
+}
+
 /**
- * 走到基岩附近。替代原来的寻路插件（限制下落高度、禁跑酷）：
- * 这里用带防掉坑检查的直线行走，走不到就返回 false。
+ * 在目标周围 3 格内挑一个可站立、能覆盖 target 的站位。
+ * 站位不同 → findScheme 看到的支撑/空位不同，换位重算才有机会成功；
+ * exclude 记录已经试过的站位，避免「找不到方案」时反复站回同一格。
  */
+function pickStandCell(bot, T, exclude, minD = 1.6, maxD = 3.0) {
+    const p0 = bot.entity.position;
+    const cands = [];
+    for (let dx = -3; dx <= 3; dx++) {
+        for (let dz = -3; dz <= 3; dz++) {
+            const dd = Math.hypot(dx, dz);
+            if (dd < minD || dd > maxD)
+                continue;
+            for (const dy of [0, 1, -1]) {
+                const c = T.offset(dx, dy, dz);
+                if (!canStandAt(bot, c))
+                    continue;
+                // 别把当前站的位置当成「新站位」
+                if (Math.hypot(c.x + 0.5 - p0.x, c.z + 0.5 - p0.z) < 0.8)
+                    continue;
+                const k = `${c.x},${c.y},${c.z}`;
+                if (exclude && exclude.has(k))
+                    continue;
+                cands.push({ c, d: Math.hypot(c.x + 0.5 - p0.x, c.z + 0.5 - p0.z) });
+            }
+        }
+    }
+    cands.sort((a, b) => a.d - b.d);
+    return cands.length ? cands[0].c : null;
+}
+
+/** 向下走时，落点上方到当前脚下之间的通道必须没有实心方块 */
+function dropPathClear(bot, c, feetY) {
+    for (let y = c.y + 2; y < feetY; y++) {
+        if (!isReplaceable(blockAt(bot, new Vec3(c.x, y, c.z))))
+            return false;
+    }
+    return true;
+}
+
+/**
+ * 贴地基岩场专用走位：一格一格走，只踩「脚下实心」的格子。
+ * 不用 A*：A* 在等代价路径上会挑兜圈/绕行路线，表现就是莫名往北再折返；
+ * 这里直接朝目标走，某条轴前方没有地板时换另一条轴，走不通就停下上报。
+ * 朝向必须用 mineflayer lookAt 的换算 atan2(-dx, -dz)，否则南北会走反。
+ */
+async function stepWalkTo(bot, goal, log, maxMs = 6000) {
+    const deadline = Date.now() + maxMs;
+    let stuck = 0;
+    try {
+        while (Date.now() < deadline) {
+            const p = bot.entity.position;
+            const dx = goal.x - p.x;
+            const dz = goal.z - p.z;
+            if (Math.hypot(dx, dz) <= 0.7)
+                break;
+            const feet = p.floored();
+            const axes = Math.abs(dx) >= Math.abs(dz)
+                ? [{ k: 'x', s: Math.sign(dx) }, { k: 'z', s: Math.sign(dz) }]
+                : [{ k: 'z', s: Math.sign(dz) }, { k: 'x', s: Math.sign(dx) }];
+            let plan = null;
+            for (const a of axes) {
+                if (!a.s)
+                    continue;
+                const ox = a.k === 'x' ? a.s : 0;
+                const oz = a.k === 'z' ? a.s : 0;
+                // 同层优先，其次上一格台阶（跳），最后允许向下掉 1~3 格
+                for (const dy of [0, 1, -1, -2, -3]) {
+                    const c = feet.offset(ox, dy, oz);
+                    if (!canStandAt(bot, c))
+                        continue;
+                    if (dy < 0 && !dropPathClear(bot, c, feet.y))
+                        continue;
+                    plan = { cell: c, up: dy === 1 };
+                    break;
+                }
+                if (plan)
+                    break;
+            }
+            if (!plan) {
+                log(`[MOVE] 前方没有可踩方块，停在 ${bot.entity.position.x.toFixed(1)},${bot.entity.position.z.toFixed(1)}`);
+                return false;
+            }
+            const c = plan.cell;
+            const tx = c.x + 0.5;
+            const tz = c.z + 0.5;
+            await bot.look(Math.atan2(-(tx - p.x), -(tz - p.z)), 0, true);
+            const before = bot.entity.position.clone();
+            let arrived = false;
+            // 降低走速：短按前进、逐步蹭过去，避免高速冲过头或踩空
+            for (let i = 0; i < 5; i++) {
+                bot.setControlState('forward', true);
+                if (plan.up)
+                    bot.setControlState('jump', true);
+                await sleep(100);
+                bot.setControlState('forward', false);
+                bot.setControlState('jump', false);
+                await sleep(80);
+                const np = bot.entity.position;
+                if (Math.abs(np.x - tx) < 0.45 && Math.abs(np.z - tz) < 0.45) {
+                    arrived = true;
+                    break;
+                }
+            }
+            bot.setControlState('forward', false);
+            bot.setControlState('jump', false);
+            await sleep(60);
+            if (!arrived && bot.entity.position.distanceTo(before) < 0.12)
+                stuck++;
+            else
+                stuck = 0;
+            if (stuck >= 4)
+                return false;
+        }
+    }
+    finally {
+        try {
+            bot.clearControlStates();
+        }
+        catch (e) { /* 忽略 */ }
+    }
+    return Math.hypot(goal.x - bot.entity.position.x, goal.z - bot.entity.position.z) <= 1.6;
+}
+
+/** 走到基岩附近（贴地逐格走；远距离才退回 A*） */
 async function goNearTarget(bot, T, log, opts = {}) {
     try {
         if (!(await ensureFloor(bot, log)))
             return false;
-        const r = await gotoSmart(bot, T, Object.assign({ range: 2.5, timeoutMs: 9000 }, opts));
-        if (!r.ok)
-            log('寻路未完全到位，尝试直走');
-        if (distToCell(bot, T) > 3.2)
-            await walkDirectTo(bot, T.offset(0.5, 0.5, 0.5), Object.assign({ range: 2.5, timeoutMs: 2500 }, opts, { guardVoid: true, usePathfinder: false }));
-        await ensureFloor(bot, log);
+        const p0 = bot.entity.position;
+        const hd = Math.hypot(T.x + 0.5 - p0.x, T.z + 0.5 - p0.z);
+        const dy = (T.y + 1) - p0.y; // T 是脚下那层，站到相邻格后脚在 T.y+1
+        if (hd <= 12 && Math.abs(dy) <= 1.1) {
+            // 同一基岩层：逐格直线走，绝不走 A*（A* 等代价路径会绕路，表现为莫名往北再折返）
+            const from = `${p0.x.toFixed(1)},${p0.z.toFixed(1)}`;
+            const stand = standCellFor(bot, T);
+            if (stand) {
+                await stepWalkTo(bot, { x: stand.x + 0.5, z: stand.z + 0.5 }, log, 6000);
+                log(`[MOVE] ${from} → 站位 ${stand.x},${stand.z}（目标 ${T.x},${T.y},${T.z}）`);
+            }
+            else {
+                await stepWalkTo(bot, { x: T.x + 0.5, z: T.z + 0.5 }, log, 6000);
+                log(`[MOVE] ${from} → 目标旁（目标 ${T.x},${T.y},${T.z}）`);
+            }
+            await ensureFloor(bot, log);
+        }
+        else {
+            // 远距离 / 高层差：保留 A*，限制下落与跑酷
+            const r = await gotoSmart(bot, T, Object.assign({ range: 2.5, timeoutMs: 12000 }, opts));
+            if (!r.ok)
+                log('寻路未完全到位，改用逐格走');
+            if (distToCell(bot, T) > 3.2)
+                await stepWalkTo(bot, { x: T.x + 0.5, z: T.z + 0.5 }, log, 6000);
+            await ensureFloor(bot, log);
+        }
         const d = distToCell(bot, T);
         if (d > REACH) {
             log(`无法靠近基岩（还剩 ${d.toFixed(1)} 格）`);
@@ -296,6 +464,10 @@ async function waitOnGround(bot, timeoutMs) {
 
 module.exports = {
     ensureFloor,
+    canStandAt,
+    standCellFor,
+    pickStandCell,
+    stepWalkTo,
     walkDirectTo,
     gotoSmart,
     goNearTarget,

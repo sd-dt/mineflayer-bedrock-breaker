@@ -1,6 +1,6 @@
 {
   "name": "mineflayer-bedrock-breaker",
-  "version": "0.1.0-beta.2",
+  "version": "0.1.0-beta.3",
   "description": "Mineflayer 自动破基岩（bedrock breaker）独立提取版 (beta)：只依赖 mineflayer + vec3",
   "main": "src/bedrock.js",
   "repository": {

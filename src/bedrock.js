@@ -14,10 +14,14 @@
 const { Vec3 } = require('vec3');
 const {
     DIRS,
+    REACH,
     sleep,
     nameOf,
     blockAt,
+    isReplaceable,
+    hasSolidNeighbor,
     isDebrisName,
+    isBotCell,
     lookPacketFor,
     faceIndexOf,
     sendPlace,
@@ -34,6 +38,7 @@ const {
     arrangeHotbar,
     prepHotbar,
     ensureLoose,
+    ensureFreeSlots,
     materialReport,
     pickaxeStatus,
     equipUsablePickaxe,
@@ -43,7 +48,10 @@ const {
     eatIfHungry
 } = require('./inventory');
 const {
+    ensureFloor,
     goNearTarget,
+    stepWalkTo,
+    pickStandCell,
     stepOffBedrock,
     walkBackTo,
     waitOnGround
@@ -158,6 +166,66 @@ async function sweepDebris(bot, radius, log) {
     if (log)
         log(`清扫残留 ${cells.length} 个方块`);
     return cells.length;
+}
+
+/**
+ * 找不到现成方案时，找一个可以先用粘液块补出来的「活塞点击面」。
+ * 活塞必须贴着实心面才放得上；背后是空气时先放一块粘液块，活塞就能放上去，
+ * 火把底座的支撑仍由 findScheme 的 needSupport 负责。
+ */
+function pickSlimeHelper(bot, T, bannedD) {
+    let best = null;
+    for (const D of DIRS) {
+        if (bannedD && bannedD.has(D.name))
+            continue;
+        const pistonPos = T.plus(D.d);
+        if (!isReplaceable(blockAt(bot, pistonPos)))
+            continue;
+        for (const F of DIRS) {
+            if (F.d.equals(D.d.clone().scale(-1)))
+                continue;
+            const headPos = pistonPos.plus(F.d);
+            if (!isReplaceable(blockAt(bot, headPos)))
+                continue;
+            const ref = pistonPos.minus(F.d);
+            if (ref.equals(T) || !isReplaceable(blockAt(bot, ref)))
+                continue;
+            if (!hasSolidNeighbor(bot, ref) || isBotCell(bot, ref))
+                continue;
+            const reach = Math.max(distToCell(bot, pistonPos), distToCell(bot, ref));
+            if (reach > REACH)
+                continue;
+            if (!best || reach < best.reach)
+                best = { pos: ref, reach };
+        }
+    }
+    return best ? best.pos : null;
+}
+
+/** 放一块粘液块当活塞的点击面，确认放上返回 true */
+async function placeHelperSlime(bot, pos, slots, log) {
+    if (!slots || slots.slimeSlot < 0)
+        return false;
+    const side = sideToPlaceOn(bot, pos);
+    if (!side)
+        return false;
+    try {
+        bot.setQuickBarSlot(slots.slimeSlot);
+        await sleep(60);
+        sendPlace(bot, pos, side);
+        const end = Date.now() + 450;
+        while (Date.now() < end) {
+            await sleep(30);
+            if (nameOf(blockAt(bot, pos)) === 'slime_block') {
+                log(`无方案：放粘液块 ${pos.x},${pos.y},${pos.z} 创造活塞放置面`);
+                return true;
+            }
+        }
+    }
+    catch (e) {
+        log('放粘液块失败：' + e.message);
+    }
+    return false;
 }
 
 // ───────────────────────────── 批量搭台 / 爆发 / 清理 ─────────────────────────────
@@ -865,6 +933,14 @@ class BedrockBreaker {
             let pending = targets.slice();
 
             const addFail = (T, reason) => {
+                // 复核目标格：可能爆炸已经生效、只是判定时客户端还没收到方块更新。
+                // 已经不是基岩就直接按成功计，避免「明明破了却记失败、还反复重破空气」。
+                const b = blockAt(bot, T);
+                if (b && b.name && !/bedrock/i.test(String(b.name))) {
+                    okCount++;
+                    log(`基岩 ${T.x},${T.y},${T.z} 复核已不是基岩（${nameOf(b)}），按成功计`);
+                    return;
+                }
                 failCount++;
                 if (fails.length < 8)
                     fails.push(`${T.x},${T.y},${T.z}（${reason}）`);
@@ -880,8 +956,8 @@ class BedrockBreaker {
                         bannedDirs.set(k, new Set());
                     bannedDirs.get(k).add(dirName);
                 }
-                // 结构性不可行的（无放置方案/过不去/缺急迫）只再试 1 次
-                const maxTry = /放置方案|过不去|急迫/.test(reason) ? 2 : this.maxRetries + 1;
+                // 失败的基岩最多再破 3 次（共 4 次机会）：不再对「放置方案/过不去/急迫」只给 1 次
+                const maxTry = Math.max(4, this.maxRetries + 1);
                 if (n < maxTry) {
                     retried++;
                     log(`目标 ${k} ${reason}，重试 ${n}/${maxTry - 1}`);
@@ -899,8 +975,10 @@ class BedrockBreaker {
             /** 「活塞没放上」连续失败次数（达到阈值就重同步一次） */
             let pistonFail = 0;
             let pistonResynced = false;
-            /** 已经为某个目标换过站位（避免原地死循环重试） */
-            const repositioned = new Set();
+            /** 每个目标已经试过的站位（换位重算时跳过，避免反复站回同一格） */
+            const standTried = new Map();
+            /** 已经用粘液块补过一次点击面的目标（避免反复放） */
+            const slimeHelperTried = new Set();
 
             while (pending.length) {
                 const iterT = Date.now();
@@ -945,7 +1023,22 @@ class BedrockBreaker {
                     }
                 }
                 // 按当前站位重新排序，最近的先处理（每轮重排，走位后不会还用旧顺序）
-                pending.sort((a, b) => distToCell(bot, a) - distToCell(bot, b));
+                // 等距时优先靠选区中心，再按格子哈希打散：否则稳定排序会固定偏向 -z（北），
+                // 表现为每批都往北挪一点、走到边缘再折返
+                const midX = (lo.x + hi.x) / 2;
+                const midZ = (lo.z + hi.z) / 2;
+                const cellHash = (p) => ((p.x * 73856093) ^ (p.z * 19349663)) & 0xffff;
+                pending.sort((a, b) => {
+                    const da = distToCell(bot, a);
+                    const db = distToCell(bot, b);
+                    if (Math.abs(da - db) > 0.3)
+                        return da - db;
+                    const ca = Math.abs(a.x - midX) + Math.abs(a.z - midZ);
+                    const cb = Math.abs(b.x - midX) + Math.abs(b.z - midZ);
+                    if (ca !== cb)
+                        return ca - cb;
+                    return cellHash(a) - cellHash(b);
+                });
                 const T0 = pending[0];
                 // bot 掉虚空被传送走 / 被人拉走：先走回现场，走不回就中止
                 const away = bot.entity.position.distanceTo(T0);
@@ -1019,6 +1112,8 @@ class BedrockBreaker {
                     await stepOffBedrock(bot, T0, log, lo, hi, moveOpts);
                     msStep = Date.now() - t2;
                 }
+                // 吸取地面掉落物需要空间：每轮保证至少 3 个空格子
+                await ensureFreeSlots(bot, 3, log);
                 // 先靠近基岩，findScheme 才能找到够得到的方案
                 {
                     const goT = Date.now();
@@ -1046,44 +1141,71 @@ class BedrockBreaker {
                     continue;
                 }
                 // 当前站位一次能处理的所有基岩：整批一起摆、同一 tick 爆发
-                const cap = Math.max(1, Math.min(this.batchMax, Math.floor(countItem(bot, 'piston') / 2), countItem(bot, 'redstone_torch')));
-                let slimeAvail = countItem(bot, 'slime_block');
-                const group = [];
-                for (const T of pending) {
-                    if (group.length >= cap)
-                        break;
-                    // 只处理真正够得着的（原版 reach 4.5 按眼睛算，脚距要更严格）
-                    if (reachOf(bot, T) > 3.6)
-                        continue;
-                    if (isUnderBot(bot, T))
-                        continue;
-                    // 贴着 bot 站位的格子先跳过：bot 自己的身体会挡住活塞/火把的放置
-                    if (distToCell(bot, T) < 1.5)
-                        continue;
-                    const s = findScheme(bot, T, bannedDirs.get(keyOf(T)));
-                    if (!s)
-                        continue;
-                    if (s.needSupport) {
-                        if (slimeAvail < 1)
+                const buildGroup = () => {
+                    const cap = Math.max(1, Math.min(this.batchMax, Math.floor(countItem(bot, 'piston') / 2), countItem(bot, 'redstone_torch')));
+                    let slimeAvail = countItem(bot, 'slime_block');
+                    const list = [];
+                    for (const T of pending) {
+                        if (list.length >= cap)
+                            break;
+                        // 只处理真正够得着的（按眼睛算的服务端 reach 换算成脚距）
+                        if (reachOf(bot, T) > REACH)
                             continue;
+                        if (isUnderBot(bot, T))
+                            continue;
+                        // 贴着 bot 站位的格子先跳过：bot 自己的身体会挡住活塞/火把的放置
+                        if (distToCell(bot, T) < 1.5)
+                            continue;
+                        const s = findScheme(bot, T, bannedDirs.get(keyOf(T)));
+                        if (!s)
+                            continue;
+                        if (s.needSupport && slimeAvail < 1)
+                            continue;
+                        if (schemeConflicts(list, s))
+                            continue;
+                        if (s.needSupport)
+                            slimeAvail -= 1;
+                        list.push(s);
                     }
-                    if (schemeConflicts(group, s))
-                        continue;
-                    if (s.needSupport)
-                        slimeAvail -= 1;
-                    group.push(s);
-                }
+                    return list;
+                };
+                let group = buildGroup();
                 if (!group.length) {
-                    // 站位附近没有可执行方案：先靠近目标换位重算（原地反复 findScheme 必然还是失败）
+                    // 当前站位没有可用方案：先换一个没试过的站位重算。
+                    // 原地反复 findScheme 必然还是失败；只换一次位就判死会跳过很多明明能破的基岩
                     const k0 = keyOf(T0);
-                    if (!repositioned.has(k0) && distToCell(bot, T0) <= 8) {
-                        repositioned.add(k0);
-                        log(`当前站位没有可用方案，先靠近 ${k0} 重算`);
-                        if (await goNearTarget(bot, T0, log, moveOpts))
-                            continue;
+                    let tried = standTried.get(k0);
+                    if (!tried) {
+                        tried = new Set();
+                        standTried.set(k0, tried);
                     }
-                    bump(T0, '找不到放置方案', false);
-                    continue;
+                    const cell = tried.size < 4 ? pickStandCell(bot, T0, tried) : null;
+                    if (cell) {
+                        tried.add(`${cell.x},${cell.y},${cell.z}`);
+                        const from = `${bot.entity.position.x.toFixed(1)},${bot.entity.position.z.toFixed(1)}`;
+                        log(`目标 ${k0} 当前站位没有可用方案，换站位 ${cell.x},${cell.y},${cell.z} 重算（${tried.size}/4）`);
+                        await stepWalkTo(bot, { x: cell.x + 0.5, z: cell.z + 0.5 }, log, 6000);
+                        await ensureFloor(bot, log);
+                        log(`[MOVE] ${from} → 重算站位 ${cell.x},${cell.z}（目标 ${k0}）`);
+                        continue;
+                    }
+                    // 换位都不行：用粘液块给活塞补一个点击面，放完立刻重算。
+                    // 不能等下一轮——每轮开头的 sweepDebris 会把这类残留清掉。
+                    if (!slimeHelperTried.has(k0) && countItem(bot, 'slime_block') >= 1) {
+                        const hp = pickSlimeHelper(bot, T0, bannedDirs.get(k0));
+                        if (hp) {
+                            slimeHelperTried.add(k0);
+                            if (await placeHelperSlime(bot, hp, slots, log)) {
+                                const g2 = buildGroup();
+                                if (g2.length)
+                                    group = g2;
+                            }
+                        }
+                    }
+                    if (!group.length) {
+                        bump(T0, '找不到放置方案', false);
+                        continue;
+                    }
                 }
                 // 先摘出待办；失败的目标按次数重新排队
                 const gkeys = new Set(group.map((s) => keyOf(s.T)));
@@ -1122,7 +1244,7 @@ class BedrockBreaker {
                 const burstT = Date.now();
                 // 摆完台再确认一次够不够得着：走位后可能仍有边缘目标超出 reach，
                 // 这种硬发必被服务端拒绝，直接留到下批（不计失败次数）
-                const burstList = ready.filter((s) => reachOf(bot, s.T) <= 3.65);
+                const burstList = ready.filter((s) => reachOf(bot, s.T) <= REACH);
                 for (const s of ready) {
                     if (burstList.includes(s))
                         continue;

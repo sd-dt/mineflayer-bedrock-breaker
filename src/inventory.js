@@ -733,6 +733,108 @@ async function eatIfHungry(bot, log, foodItem = 'golden_carrot') {
     }
 }
 
+/** 把多余的材料组塞进潜影盒：每种材料保留 keep 组，其余存箱腾空位 */
+async function stowExcessToShulker(bot, log, keep = 2) {
+    const plan = [];
+    for (const name of ['piston', 'redstone_torch', 'slime_block']) {
+        const stacks = bot.inventory.items()
+            .filter((it) => it.name === name)
+            .sort((a, b) => b.count - a.count);
+        for (let i = keep; i < stacks.length; i++)
+            plan.push(stacks[i]);
+    }
+    if (!plan.length)
+        return 0;
+    const win = await openShulkerWindow(bot, log);
+    if (!win)
+        return 0;
+    const invStart = win.inventoryStart;
+    const winOf = (s) => invStart + (s - 9);
+    let moved = 0;
+    try {
+        await sleep(100);
+        for (const it of plan) {
+            let dest = -1;
+            for (let d = 0; d < 27; d++) {
+                const cur = win.slots[d];
+                if (!cur) {
+                    dest = d;
+                    break;
+                }
+                if (nameOf(cur) === it.name && cur.count < 64) {
+                    dest = d;
+                    break;
+                }
+            }
+            if (dest < 0)
+                break;
+            await bot.clickWindow(winOf(it.slot), 0, 0);
+            await sleep(80);
+            await bot.clickWindow(dest, 0, 0);
+            await sleep(120);
+            moved++;
+        }
+        if (moved)
+            log(`背包太满：存入潜影盒 ${moved} 组材料，每种保留 ${keep} 组`);
+    }
+    catch (e) {
+        log('存入潜影盒失败：' + e.message);
+    }
+    finally {
+        try {
+            await bot.closeWindow(win);
+        }
+        catch (e) { /* 忽略 */ }
+        await sleep(260);
+    }
+    return moved;
+}
+
+/**
+ * 保证背包至少有 n 个空格子（吸取地面掉落物需要空间）。
+ * 先把自己多余的材料塞进潜影盒，再丢明确是垃圾的方块/杂物；
+ * 工具、磁铁、保留的材料一律不碰。
+ */
+async function ensureFreeSlots(bot, n, log) {
+    const countEmpty = () => {
+        let empty = 0;
+        for (let i = 9; i <= 44; i++) {
+            if (!bot.inventory.slots[i])
+                empty++;
+        }
+        return empty;
+    };
+    let empty = countEmpty();
+    if (empty >= n)
+        return true;
+    // 1) 材料塞箱子
+    if (await stowExcessToShulker(bot, log)) {
+        empty = countEmpty();
+        if (empty >= n)
+            return true;
+    }
+    // 2) 仍然不够再丢垃圾
+    const junk = /^(cobblestone|dirt|gravel|flint|andesite|diorite|granite|tuff|netherrack|deepslate|cobbled_deepslate|bone_meal|rotten_flesh|poisonous_potato|string|feather|lily_pad|stick|wheat_seeds|beetroot_seeds|pumpkin_seeds|melon_seeds)$/;
+    let dropped = 0;
+    for (const it of bot.inventory.items()) {
+        if (empty >= n)
+            break;
+        if (!junk.test(it.name))
+            continue;
+        try {
+            await bot.tossStack(it);
+            empty++;
+            dropped++;
+        }
+        catch (e) { /* 忽略 */ }
+    }
+    if (dropped)
+        log(`清理背包垃圾 ${dropped} 组，留出 ${n} 个空格子（当前空位 ${empty}）`);
+    if (empty < n)
+        log(`警告：背包只有 ${empty} 个空格子，建议至少留 ${n} 个`);
+    return empty >= n;
+}
+
 module.exports = {
     sleep,
     itemsOf,
@@ -760,6 +862,8 @@ module.exports = {
     ensureHotbar,
     waitWindowOpen,
     openShulkerWindow,
+    stowExcessToShulker,
+    ensureFreeSlots,
     arrangeHotbar,
     prepHotbar,
     flatContainerData,
