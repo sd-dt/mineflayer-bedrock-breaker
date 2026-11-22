@@ -1,0 +1,41 @@
+{
+  "name": "mineflayer-bedrock-breaker",
+  "version": "0.1.0-beta.2",
+  "description": "Mineflayer 自动破基岩（bedrock breaker）独立提取版 (beta)：只依赖 mineflayer + vec3",
+  "main": "src/bedrock.js",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/sd-dt/mineflayer-bedrock-breaker.git"
+  },
+  "bugs": {
+    "url": "https://github.com/sd-dt/mineflayer-bedrock-breaker/issues"
+  },
+  "homepage": "https://github.com/sd-dt/mineflayer-bedrock-breaker#readme",
+  "author": "sd-dt",
+  "files": [
+    "src",
+    "README.md",
+    "example.js"
+  ],
+  "scripts": {
+    "example": "node example.js"
+  },
+  "keywords": [
+    "mineflayer",
+    "minecraft",
+    "bedrock",
+    "piston",
+    "beta"
+  ],
+  "license": "MIT",
+  "engines": {
+    "node": ">=16"
+  },
+  "dependencies": {
+    "mineflayer": "^4.20.0",
+    "vec3": "^0.1.10"
+  },
+  "optionalDependencies": {
+    "mineflayer-pathfinder": "^2.4.5"
+  }
+}
