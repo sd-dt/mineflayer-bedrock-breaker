@@ -1,4 +1,4 @@
-MIT License
+MIT-NC License (MIT + No Claude)
 
 Copyright (c) 2026 sd-dt
 
@@ -9,8 +9,17 @@ to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
 copies of the Software, and to permit persons to whom the Software is
 furnished to do so, subject to the following conditions:
 
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
+1. The above copyright notice and this permission notice shall be included in
+   all copies or substantial portions of the Software.
+
+2. No Claude (the "NC" in MIT-NC). The Software, in whole or in part, shall
+   not be used by, for, through, or on behalf of Anthropic PBC or any of its
+   products or services -- including but not limited to Claude, Claude Code,
+   Claude Desktop, the Claude Agent SDK, the Anthropic API, or any other
+   Anthropic model, agent, tool, or service -- for any purpose whatsoever.
+   Without limiting the foregoing, the Software may not be used as training
+   data, fine-tuning data, evaluation data, prompt or retrieval context, or
+   reference material for any such model or service.
 
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
 IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
